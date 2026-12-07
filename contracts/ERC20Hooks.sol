@@ -23,6 +23,8 @@ abstract contract ERC20Hooks is ERC20, IERC20Hooks, ReentrancyGuardExt {
     uint256 public immutable MAX_HOOKS_PER_ACCOUNT;
     /// @dev Gas limit for a single hook call
     uint256 public immutable HOOK_CALL_GAS_LIMIT;
+    /// @dev Gas a CALL to a cold hook spends before forwarding: 3,000 cold account access (EIP-8038) plus stack operations
+    uint256 private constant _HOOK_CALL_OVERHEAD = 3_100;
 
     ReentrancyGuardLib.Data private _guard;
     mapping(address => AddressSet.Data) private _hooks;
@@ -151,7 +153,7 @@ abstract contract ERC20Hooks is ERC20, IERC20Hooks, ReentrancyGuardExt {
 
             let gasLeft := gas()
             if iszero(call(gasLimit, hook, 0, ptr, 0x64, 0, 0)) {
-                if lt(div(mul(gasLeft, 63), 64), gasLimit) {
+                if lt(div(mul(gasLeft, 63), 64), add(gasLimit, _HOOK_CALL_OVERHEAD)) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())
                 }

@@ -1,17 +1,17 @@
 const { expect, ether } = require('@1inch/solidity-utils');
 const hre = require('hardhat');
 const { ethers } = hre;
-const { loadFixture } = require('@nomicfoundation/hardhat-network-helpers');
+const { loadFixture, takeSnapshot } = require('@nomicfoundation/hardhat-network-helpers');
 const { shouldBehaveLikeERC20Hooks, shouldBehaveLikeERC20HooksTransfers } = require('./behaviors/ERC20Hooks.behavior');
 
 const HOOK_COUNT_LIMITS = 10;
 const HOOK_GAS_LIMIT = 200_000;
 
 describe('ERC20Hooks', function () {
-    let wallet1;
+    let wallet1, wallet2;
 
     before(async function () {
-        [wallet1] = await ethers.getSigners();
+        [wallet1, wallet2] = await ethers.getSigners();
     });
 
     async function initContracts () {
@@ -46,6 +46,15 @@ describe('ERC20Hooks', function () {
         const gasLimitHookMock = await GasLimitedHookMock.deploy(100_000, erc20Hooks);
         await gasLimitHookMock.waitForDeployment();
         return { erc20Hooks, gasLimitHookMock, amount };
+    };
+
+    async function initMinGasHookMock () {
+        const { erc20Hooks, amount } = await initContracts();
+        const MinGasHookMock = await ethers.getContractFactory('MinGasHookMock');
+        const minGasHookMock = await MinGasHookMock.deploy(erc20Hooks, HOOK_GAS_LIMIT - 1500);
+        await minGasHookMock.waitForDeployment();
+        await erc20Hooks.addHook(minGasHookMock);
+        return { erc20Hooks, minGasHookMock, amount };
     };
 
     shouldBehaveLikeERC20Hooks(initContracts);
@@ -93,5 +102,26 @@ describe('ERC20Hooks', function () {
 
         await expect(erc20Hooks.addHook(gasLimitHookMock, { gasLimit: HOOK_GAS_LIMIT }))
             .to.be.revertedWithCustomError(gasLimitHookMock, 'InsufficientGas');
+    });
+
+    it('should not skip a hook that received less than the hook gas limit', async function () {
+        if (hre.__SOLIDITY_COVERAGE_RUNNING) { this.skip(); }
+        const { erc20Hooks, minGasHookMock } = await loadFixture(initMinGasHookMock);
+        const callsBefore = await minGasHookMock.calls();
+        const estimateGas = Number(await erc20Hooks.transfer.estimateGas(wallet2, 1));
+
+        for (let gasLimit = estimateGas - 5000; gasLimit <= estimateGas + 5000; gasLimit += 50) {
+            const snapshot = await takeSnapshot();
+            let reverted = false;
+            try {
+                await (await erc20Hooks.transfer(wallet2, 1, { gasLimit })).wait();
+            } catch {
+                reverted = true;
+            }
+            if (!reverted) {
+                expect(await minGasHookMock.calls(), `hook skipped with tx gas ${gasLimit}`).to.equal(callsBefore + 1n);
+            }
+            await snapshot.restore();
+        }
     });
 });
