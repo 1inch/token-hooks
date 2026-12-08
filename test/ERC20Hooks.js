@@ -1,7 +1,7 @@
 const { expect, ether } = require('@1inch/solidity-utils');
 const hre = require('hardhat');
 const { ethers } = hre;
-const { loadFixture, takeSnapshot } = require('@nomicfoundation/hardhat-network-helpers');
+const { loadFixture, setCode, takeSnapshot } = require('@nomicfoundation/hardhat-network-helpers');
 const { shouldBehaveLikeERC20Hooks, shouldBehaveLikeERC20HooksTransfers } = require('./behaviors/ERC20Hooks.behavior');
 
 const HOOK_COUNT_LIMITS = 10;
@@ -14,9 +14,9 @@ describe('ERC20Hooks', function () {
         [wallet1, wallet2] = await ethers.getSigners();
     });
 
-    async function initContracts () {
+    async function initContracts (hookGasLimit = HOOK_GAS_LIMIT) {
         const ERC20HooksMock = await ethers.getContractFactory('ERC20HooksMock');
-        const erc20Hooks = await ERC20HooksMock.deploy('ERC20HooksMock', 'EHM', HOOK_COUNT_LIMITS, HOOK_GAS_LIMIT);
+        const erc20Hooks = await ERC20HooksMock.deploy('ERC20HooksMock', 'EHM', HOOK_COUNT_LIMITS, hookGasLimit);
         await erc20Hooks.waitForDeployment();
 
         const amount = ether('1');
@@ -56,6 +56,13 @@ describe('ERC20Hooks', function () {
         await erc20Hooks.addHook(minGasHookMock);
         return { erc20Hooks, minGasHookMock, amount };
     };
+
+    async function delegateHook (implementation) {
+        const [, , authority] = await ethers.getSigners();
+        // Install the EIP-7702 designator directly; the authorization transaction is not under test.
+        await setCode(authority.address, ethers.concat(['0xef0100', await implementation.getAddress()]));
+        return implementation.attach(authority.address);
+    }
 
     shouldBehaveLikeERC20Hooks(initContracts);
 
@@ -110,6 +117,7 @@ describe('ERC20Hooks', function () {
         const callsBefore = await minGasHookMock.calls();
         const estimateGas = Number(await erc20Hooks.transfer.estimateGas(wallet2, 1));
 
+        let succeeded = false;
         for (let gasLimit = estimateGas - 5000; gasLimit <= estimateGas + 5000; gasLimit += 50) {
             const snapshot = await takeSnapshot();
             let reverted = false;
@@ -119,9 +127,40 @@ describe('ERC20Hooks', function () {
                 reverted = true;
             }
             if (!reverted) {
+                succeeded = true;
                 expect(await minGasHookMock.calls(), `hook skipped with tx gas ${gasLimit}`).to.equal(callsBefore + 1n);
             }
             await snapshot.restore();
         }
+        expect(succeeded, 'expected at least one successful transfer').to.be.true;
+    });
+
+    it('propagates an underfunded delegated hook revert and updates it on a funded retry', async function () {
+        if (hre.__SOLIDITY_COVERAGE_RUNNING) { this.skip(); }
+        const { erc20Hooks } = await loadFixture(initContracts);
+        const MinGasHookMock = await ethers.getContractFactory('MinGasHookMock');
+        const implementation = await MinGasHookMock.deploy(erc20Hooks, HOOK_GAS_LIMIT - 1500);
+        const hook = await delegateHook(implementation);
+        await erc20Hooks.connect(wallet2).addHook(hook);
+
+        // Each transfer starts a new transaction with both the hook and its implementation cold.
+        await expect(erc20Hooks.transfer(wallet2, 1, { gasLimit: HOOK_GAS_LIMIT }))
+            .to.be.revertedWithCustomError(hook, 'InsufficientGas');
+        expect(await erc20Hooks.balanceOf(wallet2)).to.equal(0n);
+        await erc20Hooks.transfer(wallet2, 1, { gasLimit: 2 * HOOK_GAS_LIMIT });
+        expect(await hook.calls()).to.equal(1n);
+        expect(await implementation.calls()).to.equal(0n);
+        expect(await erc20Hooks.balanceOf(wallet2)).to.equal(1n);
+    });
+
+    it('preserves the transfer when a delegated hook exhausts its full stipend', async function () {
+        // A 2,000-gas stipend cannot pay for the first storage write in HookMock._mint.
+        const { erc20Hooks } = await initContracts(2000);
+        const HookMock = await ethers.getContractFactory('HookMock');
+        const hook = await delegateHook(await HookMock.deploy('H', 'H', erc20Hooks));
+        await erc20Hooks.connect(wallet2).addHook(hook);
+        await erc20Hooks.transfer(wallet2, 1, { gasLimit: HOOK_GAS_LIMIT });
+        expect(await erc20Hooks.balanceOf(wallet2)).to.equal(1n);
+        expect(await hook.balanceOf(wallet2)).to.equal(0n);
     });
 });
