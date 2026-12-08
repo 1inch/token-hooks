@@ -23,6 +23,9 @@ abstract contract ERC20Hooks is ERC20, IERC20Hooks, ReentrancyGuardExt {
     uint256 public immutable MAX_HOOKS_PER_ACCOUNT;
     /// @dev Gas limit for a single hook call
     uint256 public immutable HOOK_CALL_GAS_LIMIT;
+    /// @dev A delegated CALL can access both the hook and its EIP-7702 target cold.
+    /// Allow 3,000 gas per access (EIP-8038) plus 100 for instructions between GAS and CALL.
+    uint256 private constant _HOOK_CALL_OVERHEAD = 6_100;
 
     ReentrancyGuardLib.Data private _guard;
     mapping(address => AddressSet.Data) private _hooks;
@@ -150,8 +153,15 @@ abstract contract ERC20Hooks is ERC20, IERC20Hooks, ReentrancyGuardExt {
             mstore(add(ptr, 0x44), amount)
 
             let gasLeft := gas()
-            if iszero(call(gasLimit, hook, 0, ptr, 0x64, 0, 0)) {
-                if lt(div(mul(gasLeft, 63), 64), gasLimit) {
+            let success := call(gasLimit, hook, 0, ptr, 0x64, 0, 0)
+            let gasAfter := gas()
+            if iszero(success) {
+                // An early REVERT returns unused gas, so gasAfter alone cannot establish what was forwarded.
+                let available := 0
+                if gt(gasLeft, _HOOK_CALL_OVERHEAD) { available := sub(gasLeft, _HOOK_CALL_OVERHEAD) }
+                // EIP-150 retains floor(available / 64) after CALL costs. Keep the post-call OOG check as a backstop.
+                let forwardable := sub(available, div(available, 64))
+                if or(lt(forwardable, gasLimit), lt(gasAfter, div(gasLimit, 63))) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())
                 }

@@ -23,7 +23,11 @@ module.exports = {
             viaIR: true,
         },
     },
-    networks,
+    networks: {
+        ...networks,
+        // Execute delegated-hook tests with EIP-7702 enabled; keep the compiler target unchanged.
+        hardhat: { ...networks.hardhat, hardfork: 'prague' },
+    },
     namedAccounts: {
         deployer: {
             default: 0,
