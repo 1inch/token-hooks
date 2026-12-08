@@ -152,8 +152,13 @@ abstract contract ERC20Hooks is ERC20, IERC20Hooks, ReentrancyGuardExt {
             mstore(add(ptr, 0x44), amount)
 
             let gasLeft := gas()
-            if iszero(call(gasLimit, hook, 0, ptr, 0x64, 0, 0)) {
-                if lt(div(mul(gasLeft, 63), 64), add(gasLimit, _HOOK_CALL_OVERHEAD)) {
+            let success := call(gasLimit, hook, 0, ptr, 0x64, 0, 0)
+            let gasAfter := gas()
+            if iszero(success) {
+                // The first check also catches hooks that revert on low gas themselves and return the rest.
+                // The second catches out-of-gas whatever CALL costed (e.g. EIP-7702 delegated hooks),
+                // since an out-of-gas callee leaves the caller only 1/64 of the gas left after those costs.
+                if or(lt(div(mul(gasLeft, 63), 64), add(gasLimit, _HOOK_CALL_OVERHEAD)), lt(gasAfter, div(gasLimit, 63))) {
                     returndatacopy(ptr, 0, returndatasize())
                     revert(ptr, returndatasize())
                 }
